@@ -1,5 +1,8 @@
 # FocusSiren
 
+> [!WARNING]
+> **Status: Not Properly Working Yet (WIP)** — Live end-to-end phone distraction detection is currently incomplete/under investigation (requires a newer Ollama version than `0.30.7` for `gemma4:e2b` vision support and further real-world calibration). Paused for now.
+
 **FocusSiren** is a 100% local, privacy-first, low-RAM Windows 11 desktop application that pairs a customizable Pomodoro timer with a two-stage AI webcam distraction detector (**MediaPipe Face Landmarker** gatekeeper + local **Ollama `gemma4:e2b`** vision judge). If you pick up your phone or doomscroll during a Focus session, FocusSiren confirms it with a 2-strike anti-false-positive check and sounds an alarm until you get back on task.
 
 ---
