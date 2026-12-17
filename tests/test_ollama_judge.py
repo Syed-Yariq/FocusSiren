@@ -183,3 +183,29 @@ def test_cold_start_timeout_switches_to_strict_warm_timeout_after_first_call() -
     judge.unload_model()
     judge.judge_frame(_make_dummy_frame())
     assert session.post.call_args.kwargs["timeout"] == 30.0
+
+
+def test_auto_fallback_on_404_switches_to_installed_model_and_retries() -> None:
+    session = MagicMock(spec=requests.Session)
+    resp_404 = MagicMock()
+    resp_404.status_code = 404
+
+    resp_200 = _mock_response(
+        {"message": {"content": '{"distracted": true, "reason": "Holding smartphone"}'}}
+    )
+    session.post.side_effect = [resp_404, resp_200]
+    session.get.return_value = _mock_response(
+        {"models": [{"name": "gemma4:e4b"}, {"name": "llava:latest"}]}
+    )
+
+    judge = OllamaJudge(
+        model="gemma4:e2b", auto_fallback_on_404=True, session=session
+    )
+    res = judge.judge_frame(_make_dummy_frame())
+
+    assert res.distracted is True
+    assert res.reason == "Holding smartphone"
+    assert res.error is None
+    assert judge.model == "gemma4:e4b"
+    assert session.post.call_count == 2
+    assert session.post.call_args_list[1].kwargs["json"]["model"] == "gemma4:e4b"

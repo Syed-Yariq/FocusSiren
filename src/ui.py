@@ -276,7 +276,7 @@ class _BootstrapHealthWorker(QThread):
     def run(self) -> None:
         if self._auto_start_server:
             health = self._bootstrapper.ensure_server_running(
-                wait_timeout_s=6.0,
+                wait_timeout_s=15.0,
                 status_callback=self.status_message.emit,
             )
         else:
@@ -364,6 +364,7 @@ class MainWindow(QMainWindow):
             model=DEFAULT_MODEL,
             timeout_s=8.0,
             cold_start_timeout_s=30.0,
+            auto_fallback_on_404=True,
         )
         self.bootstrapper = OllamaBootstrapper(
             base_url=DEFAULT_OLLAMA_URL, model=DEFAULT_MODEL
@@ -378,6 +379,7 @@ class MainWindow(QMainWindow):
         self._gatekeeper: Optional[GatekeeperThread] = None
         self._active_workers: list[QThread] = []
         self._vlm_busy: bool = False
+        self._health_checking: bool = False
         self._session_gen: int = 0
         self._user_set_model: bool = False
         self._ignore_yaw: bool = True
@@ -528,6 +530,14 @@ class MainWindow(QMainWindow):
         )
         self.calibrate_btn.clicked.connect(self._on_calibrate_pose)
         toggles_row.addWidget(self.calibrate_btn)
+
+        self.check_now_btn = QPushButton("Check Now")
+        self.check_now_btn.setObjectName("subtleBtn")
+        self.check_now_btn.setToolTip(
+            "Immediately capture a frame and test Stage 2 Ollama phone detection"
+        )
+        self.check_now_btn.clicked.connect(self._on_check_now)
+        toggles_row.addWidget(self.check_now_btn)
 
         self.preview_toggle_btn = QPushButton("Webcam Preview")
         self.preview_toggle_btn.setObjectName("subtleBtn")
@@ -782,6 +792,7 @@ class MainWindow(QMainWindow):
         model_name = self.model_input.text().strip() or DEFAULT_MODEL
         if model_name != self.ollama_judge.model:
             self._user_set_model = True
+            self.ollama_judge.auto_fallback_on_404 = False
             self.ollama_judge.set_model(model_name)
             self.bootstrapper.model = model_name
             self._check_ollama_health(auto_start=False)
@@ -815,6 +826,29 @@ class MainWindow(QMainWindow):
             )
         else:
             self.pose_label.setText("Will calibrate automatically when Focus starts")
+
+    def _on_check_now(self) -> None:
+        if not self.state_machine.is_monitoring_active:
+            print("[FocusSiren] Check Now ignored: start Focus first", flush=True)
+            self.reason_label.setText("Start Focus first to run a live check")
+            return
+        frame = (
+            self._gatekeeper.get_latest_frame()
+            if self._gatekeeper is not None
+            else None
+        )
+        if frame is None:
+            print("[FocusSiren] Check Now ignored: no webcam frame yet", flush=True)
+            self.reason_label.setText("Waiting for webcam frame...")
+            return
+        print(
+            f"[FocusSiren] Manual Check Now triggered (model={self.ollama_judge.model})",
+            flush=True,
+        )
+        action = self.state_machine.on_fallback_check()
+        if action.request_vlm_check:
+            self._handle_action(action, frame=frame)
+            self._refresh_ui()
 
     def _on_volume_changed(self, value: int) -> None:
         self.volume_pct_label.setText(f"{value}%")
@@ -898,7 +932,14 @@ class MainWindow(QMainWindow):
             self._start_gatekeeper()
 
         if action.start_alarm:
+            print(
+                f"[FocusSiren] ALARM STARTED: {action.alarm_reason}",
+                flush=True,
+            )
             self.alarm.start(action.alarm_reason)
+
+        if action.stop_alarm and not action.stop_monitoring:
+            print("[FocusSiren] ALARM CLEARED (back on task)", flush=True)
 
         if action.request_vlm_check and action.check_kind:
             target_frame = frame
@@ -983,15 +1024,25 @@ class MainWindow(QMainWindow):
             self._handle_action(action)
             self._refresh_ui()
 
-    def _on_suspicious_posture(self, frame: np.ndarray, _status: PoseStatus) -> None:
+    def _on_suspicious_posture(self, frame: np.ndarray, status: PoseStatus) -> None:
         action = self.state_machine.on_suspicious_posture()
         if action.request_vlm_check:
+            print(
+                f"[FocusSiren] Stage 1 suspicious -> VLM ({status.suspicious_reason}, "
+                f"dPitch={status.rel_pitch_deg:+.1f}°, hand={status.hand_phone_pose})",
+                flush=True,
+            )
             self._handle_action(action, frame=frame)
             self._refresh_ui()
 
-    def _on_fallback_check(self, frame: np.ndarray, _status: PoseStatus) -> None:
+    def _on_fallback_check(self, frame: np.ndarray, status: PoseStatus) -> None:
         action = self.state_machine.on_fallback_check()
         if action.request_vlm_check:
+            print(
+                f"[FocusSiren] Stage 1 fallback timer -> VLM "
+                f"(dPitch={status.rel_pitch_deg:+.1f}°, hand={status.hand_phone_pose})",
+                flush=True,
+            )
             self._handle_action(action, frame=frame)
             self._refresh_ui()
 
@@ -1015,6 +1066,9 @@ class MainWindow(QMainWindow):
         worker.finished.connect(_cleanup)
 
     def _check_ollama_health(self, auto_start: bool = False) -> None:
+        if self._health_checking:
+            return
+        self._health_checking = True
         worker = _BootstrapHealthWorker(
             self.bootstrapper, auto_start_server=auto_start, parent=self
         )
@@ -1024,6 +1078,13 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_health_result(self, health: OllamaHealth) -> None:
+        self._health_checking = False
+        print(
+            f"[FocusSiren] Health: reachable={health.reachable} model={self.ollama_judge.model} "
+            f"available={health.model_available} installed={health.available_models} "
+            f"recommended={health.recommended_model}",
+            flush=True,
+        )
         # If default model isn't pulled yet, auto-switch to an installed local vision
         # model (e.g. gemma4:e4b) so FocusSiren works out of the box with zero 404s.
         if (
@@ -1040,6 +1101,7 @@ class MainWindow(QMainWindow):
             self.model_input.blockSignals(False)
             self.ollama_status_label.setText(f"Ollama ready ({rec} · auto)")
             self.pull_model_btn.setVisible(False)
+            print(f"[FocusSiren] Auto-selected vision model: {rec}", flush=True)
             return
 
         self.ollama_status_label.setText(health.message)
@@ -1078,12 +1140,30 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_vlm_worker_result(
-        self, result: JudgeResult, _check_kind: str, session_gen: int
+        self, result: JudgeResult, check_kind: str, session_gen: int
     ) -> None:
         if session_gen != self._session_gen:
             # Stale response from before Pause/Reset/Skip — ignore completely
             return
         self._vlm_busy = False
+
+        # Sync UI if 404 auto-fallback switched to an installed model
+        if self.ollama_judge.model != self.model_input.text().strip():
+            rec = self.ollama_judge.model
+            self.bootstrapper.model = rec
+            self.model_input.blockSignals(True)
+            self.model_input.setText(rec)
+            self.model_input.blockSignals(False)
+            self.ollama_status_label.setText(f"Ollama ready ({rec} · auto)")
+            self.pull_model_btn.setVisible(False)
+
+        print(
+            f"[FocusSiren] Stage 2 VLM ({check_kind}, {self.ollama_judge.model}): "
+            f"distracted={result.distracted} reason={result.reason!r} "
+            f"latency={result.latency_ms:.0f}ms error={result.error}",
+            flush=True,
+        )
+
         if result.latency_ms > 0:
             self._last_latency_ms = result.latency_ms
             self.latency_label.setText(f"VLM: {result.latency_ms:.0f} ms")
@@ -1154,7 +1234,16 @@ class MainWindow(QMainWindow):
         )
 
         # Last VLM reason
-        if sm.alert_state == AlertState.WARNING:
+        if sm.alert_state == AlertState.CHECKING:
+            if not self.ollama_judge._model_warm:
+                self.reason_label.setText(
+                    f"Loading {self.ollama_judge.model} into VRAM (first check)..."
+                )
+            else:
+                self.reason_label.setText(
+                    f"Checking with {self.ollama_judge.model}..."
+                )
+        elif sm.alert_state == AlertState.WARNING:
             self.reason_label.setText(
                 f"Strike 1/2: {sm.last_vlm_reason or 'Possible phone'} · Confirming in {self.config.confirm_delay_s:.1f}s..."
             )

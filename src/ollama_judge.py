@@ -37,34 +37,29 @@ _VISION_MODEL_PRIORITY = (
 )
 
 SYSTEM_PROMPT = (
-    "You are FocusSiren, a strict privacy-first study distraction classifier. "
-    "Examine the webcam image and determine ONLY whether the user is distracted "
-    "by a smartphone or doomscrolling.\n\n"
-    "MULTI-MONITOR / ANGLED WEBCAM NOTE:\n"
-    "- The webcam may be mounted high or on a side/vertical monitor. Simply "
-    "looking angled toward a monitor is NORMAL focused work ({\"distracted\": false}).\n"
-    "- Focus on whether a smartphone is visible in hand/view OR hands are clearly "
-    "holding/tapping/scrolling a phone.\n\n"
-    "EXPLICIT ALLOWLIST (ALWAYS return {\"distracted\": false}):\n"
-    "- Holding a pen, pencil, or stylus\n"
-    "- Looking down to write in a notebook or read a textbook or paper\n"
-    "- Using a calculator, keyboard, or mouse\n"
-    "- Drinking from a mug, cup, or water bottle\n"
-    "- Resting chin or head on hand while thinking\n"
-    "- Working normally at a desk or angled toward a monitor\n\n"
+    "You are FocusSiren, a webcam smartphone-distraction classifier.\n"
+    "Look closely at the person's hands, gaze, and objects in the image.\n\n"
+    "RETURN {\"distracted\": true} IF:\n"
+    "- The person is holding, looking at, texting on, or scrolling a smartphone/mobile phone "
+    "(in one hand, two hands, held up, on the desk, or in their lap).\n"
+    "- A glowing phone screen or rectangular smartphone is visible in hand/view, OR their hands and "
+    "downward gaze clearly show phone-scrolling/texting posture.\n\n"
+    "RETURN {\"distracted\": false} (EXPLICIT ALLOWLIST):\n"
+    "- Holding a pen, pencil, or stylus; writing in a notebook or reading a paper textbook.\n"
+    "- Using a calculator, keyboard, or mouse.\n"
+    "- Drinking from a mug, cup, or water bottle.\n"
+    "- Resting chin or head on hand while looking at the monitor/thinking.\n"
+    "- Looking angled toward a side or vertical monitor (webcam may be mounted high/side).\n\n"
     "BIAS TOWARD INNOCENCE:\n"
-    "- Return {\"distracted\": true} ONLY if a smartphone is clearly visible in "
-    "hand/view OR there is unmistakable phone-holding/scrolling posture.\n"
-    "- If the image is blurry, dark, partially occluded, or ambiguous in any way, "
-    "ALWAYS return {\"distracted\": false}.\n\n"
-    "OUTPUT FORMAT:\n"
-    "Respond strictly with a single JSON object and nothing else:\n"
+    "- If the image is too blurry, dark, or genuinely ambiguous with no smartphone or "
+    "phone-scrolling posture visible, return {\"distracted\": false}.\n\n"
+    "Respond strictly with JSON only:\n"
     "{\"distracted\": true/false, \"reason\": \"short 5-word description\"}"
 )
 
 USER_PROMPT = (
-    "Is the user distracted by a smartphone or doomscrolling? "
-    "Follow the allowlist and bias toward innocence. Output strict JSON only."
+    "Look carefully for a smartphone or phone-scrolling posture. "
+    "Return JSON only: {\"distracted\": true/false, \"reason\": \"short 5-word description\"}"
 )
 
 
@@ -179,6 +174,7 @@ class OllamaJudge:
         model: str = DEFAULT_MODEL,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         cold_start_timeout_s: Optional[float] = None,
+        auto_fallback_on_404: bool = False,
         keep_alive: str = DEFAULT_KEEP_ALIVE,
         session: Optional[requests.Session] = None,
     ) -> None:
@@ -186,6 +182,7 @@ class OllamaJudge:
         self.model: str = model
         self.timeout_s: float = timeout_s
         self.cold_start_timeout_s: Optional[float] = cold_start_timeout_s
+        self.auto_fallback_on_404: bool = auto_fallback_on_404
         self.keep_alive: str = keep_alive
         self._session: requests.Session = session or requests.Session()
         self._model_warm: bool = False
@@ -297,6 +294,14 @@ class OllamaJudge:
 
         try:
             resp = self._session.post(url, json=payload, timeout=effective_timeout)
+            if getattr(resp, "status_code", 200) == 404 and self.auto_fallback_on_404:
+                health = self.check_health(timeout_s=2.0)
+                if health.recommended_model and health.recommended_model != self.model:
+                    self.set_model(health.recommended_model)
+                    payload = self.build_chat_payload(image_b64)
+                    resp = self._session.post(
+                        url, json=payload, timeout=effective_timeout
+                    )
             resp.raise_for_status()
             data = resp.json()
         except requests.Timeout:
@@ -306,6 +311,22 @@ class OllamaJudge:
                 reason="Ollama request timed out",
                 latency_ms=latency_ms,
                 error="timeout",
+            )
+        except requests.HTTPError as exc:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            status = getattr(exc.response, "status_code", None)
+            if status == 404:
+                return JudgeResult(
+                    distracted=False,
+                    reason=f"Model '{self.model}' not installed",
+                    latency_ms=latency_ms,
+                    error="model_not_found",
+                )
+            return JudgeResult(
+                distracted=False,
+                reason=f"Ollama HTTP {status or 'error'}",
+                latency_ms=latency_ms,
+                error=str(exc),
             )
         except requests.RequestException as exc:
             latency_ms = (time.perf_counter() - t0) * 1000.0
