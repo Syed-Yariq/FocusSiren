@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from src.alarm import AlarmEngine
 from src.gatekeeper import (
+    DEFAULT_FPS,
     DEFAULT_PITCH_DROP_THRESHOLD_DEG,
     GatekeeperThread,
     PoseStatus,
@@ -381,6 +382,7 @@ class MainWindow(QMainWindow):
         self._user_set_model: bool = False
         self._ignore_yaw: bool = True
         self._detect_hands: bool = True
+        self._camera_fps: float = DEFAULT_FPS
         self._pitch_drop_threshold_deg: float = DEFAULT_PITCH_DROP_THRESHOLD_DEG
         self._saved_baseline_pitch: Optional[float] = None
         self._saved_baseline_yaw: Optional[float] = None
@@ -704,6 +706,13 @@ class MainWindow(QMainWindow):
         self.pitch_drop_spin.valueChanged.connect(self._apply_settings)
         form.addRow("Look-Down Drop (vs Baseline)", self.pitch_drop_spin)
 
+        self.fps_spin = QSpinBox()
+        self.fps_spin.setRange(3, 30)
+        self.fps_spin.setValue(int(self._camera_fps))
+        self.fps_spin.setSuffix(" FPS")
+        self.fps_spin.valueChanged.connect(self._apply_settings)
+        form.addRow("Webcam / Stage 1 FPS", self.fps_spin)
+
         self.pitch_only_checkbox = QCheckBox(
             "Pitch-Only Mode (ignore left/right multi-monitor turns)"
         )
@@ -778,6 +787,7 @@ class MainWindow(QMainWindow):
             self._check_ollama_health(auto_start=False)
 
         self._pitch_drop_threshold_deg = self.pitch_drop_spin.value()
+        self._camera_fps = float(self.fps_spin.value())
         self._ignore_yaw = self.pitch_only_checkbox.isChecked()
         self._detect_hands = self.hand_detect_checkbox.isChecked()
 
@@ -786,6 +796,7 @@ class MainWindow(QMainWindow):
 
         if self._gatekeeper is not None:
             self._gatekeeper.update_thresholds(
+                fps=self._camera_fps,
                 fallback_interval_s=self.config.fallback_interval_s,
                 pitch_drop_threshold_deg=self._pitch_drop_threshold_deg,
                 ignore_yaw=self._ignore_yaw,
@@ -909,6 +920,7 @@ class MainWindow(QMainWindow):
         if self._gatekeeper is not None and self._gatekeeper.isRunning():
             return
         gk = GatekeeperThread(
+            fps=self._camera_fps,
             fallback_interval_s=self.config.fallback_interval_s,
             suspicious_hold_s=self.config.suspicious_hold_s,
             pitch_drop_threshold_deg=self._pitch_drop_threshold_deg,

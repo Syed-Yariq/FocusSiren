@@ -24,7 +24,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtGui import QImage
 
 
-DEFAULT_FPS = 3.0
+DEFAULT_FPS = 24.0
 DEFAULT_SUSPICIOUS_HOLD_S = 1.5
 DEFAULT_FALLBACK_INTERVAL_S = 10.0
 DEFAULT_PITCH_DROP_THRESHOLD_DEG = 12.0
@@ -305,8 +305,21 @@ class _FacePoseDetector:
         self, frame_bgr: np.ndarray, detect_hands: bool = True
     ) -> tuple[bool, float, float, bool, list[tuple[float, float, float, float]]]:
         """Return (face_present, pitch_deg, yaw_deg, hand_phone_pose, hand_boxes)."""
-        h, w = frame_bgr.shape[:2]
-        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        # Downscale for Stage 1 MediaPipe so 24-30 FPS stays ultra-fast and low-CPU
+        # while Stage 2 Ollama still receives the full-resolution in-memory frame.
+        orig_h, orig_w = frame_bgr.shape[:2]
+        if orig_w > 384:
+            scale = 384.0 / orig_w
+            detect_bgr = cv2.resize(
+                frame_bgr,
+                (384, max(1, int(orig_h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            detect_bgr = frame_bgr
+
+        h, w = detect_bgr.shape[:2]
+        frame_rgb = cv2.cvtColor(detect_bgr, cv2.COLOR_BGR2RGB)
         mp_image = None
 
         face_present = False
@@ -443,12 +456,15 @@ class GatekeeperThread(QThread):
 
     def update_thresholds(
         self,
+        fps: Optional[float] = None,
         fallback_interval_s: Optional[float] = None,
         pitch_drop_threshold_deg: Optional[float] = None,
         yaw_away_threshold_deg: Optional[float] = None,
         ignore_yaw: Optional[bool] = None,
         detect_hands: Optional[bool] = None,
     ) -> None:
+        if fps is not None:
+            self.fps = float(np.clip(fps, 3.0, 30.0))
         if fallback_interval_s is not None:
             self.fallback_interval_s = max(2.0, float(fallback_interval_s))
         if pitch_drop_threshold_deg is not None:
@@ -479,6 +495,7 @@ class GatekeeperThread(QThread):
             if cap.isOpened():
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                cap.set(cv2.CAP_PROP_FPS, self.fps)
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 return cap
             cap.release()
@@ -487,6 +504,7 @@ class GatekeeperThread(QThread):
         if cap.isOpened():
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            cap.set(cv2.CAP_PROP_FPS, self.fps)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             return cap
         cap.release()
@@ -563,7 +581,6 @@ class GatekeeperThread(QThread):
                 )
                 return
 
-            frame_interval = 1.0 / self.fps
             suspicious_since: Optional[float] = None
             focused_since: Optional[float] = None
             last_suspicious_emit: float = 0.0
@@ -574,10 +591,11 @@ class GatekeeperThread(QThread):
 
             while not self._stop_event.is_set():
                 loop_start = time.monotonic()
+                frame_interval = 1.0 / max(1.0, self.fps)
 
                 ok, frame = cap.read()
                 if not ok or frame is None:
-                    self._stop_event.wait(0.25)
+                    self._stop_event.wait(0.05)
                     continue
 
                 with self._frame_lock:
@@ -587,12 +605,13 @@ class GatekeeperThread(QThread):
                     detector.detect(frame, detect_hands=self.detect_hands)
                 )
 
-                # Collect 3 samples (~1s) whenever calibration is requested
+                # Collect ~0.5s of samples whenever calibration is requested
+                cal_target = max(3, int(round(self.fps * 0.5)))
                 if self._calibrate_requested.is_set():
                     if face_present:
                         cal_pitches.append(pitch_deg)
                         cal_yaws.append(yaw_deg)
-                        if len(cal_pitches) >= 3:
+                        if len(cal_pitches) >= cal_target:
                             self._baseline_pitch = float(np.median(cal_pitches))
                             self._baseline_yaw = float(np.median(cal_yaws))
                             cal_pitches.clear()
