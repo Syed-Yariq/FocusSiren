@@ -29,11 +29,12 @@ VLM_JPEG_QUALITY = 80
 # Vision model preference order when auto-detecting an installed fallback model
 _VISION_MODEL_PRIORITY = (
     "gemma4:e2b",
-    "gemma4:e4b",
-    "gemma4",
+    "llava",
     "qwen2.5vl",
     "llama3.2-vision",
-    "llava",
+    "minicpm-v",
+    "gemma4:e4b",
+    "gemma4",
 )
 
 SYSTEM_PROMPT = (
@@ -109,11 +110,34 @@ def _validate_localhost_url(url: str) -> str:
     return url.rstrip("/")
 
 
+def _enhance_low_light(frame: np.ndarray) -> np.ndarray:
+    """Brighten dim webcam frames in memory (adaptive gamma + mild CLAHE) for VLM clarity."""
+    mean_luma = float(np.mean(frame))
+    if mean_luma >= 85.0 or mean_luma <= 1.0:
+        return frame
+
+    gamma = max(0.45, min(0.75, mean_luma / 110.0))
+    lut = np.array(
+        [int(round(((i / 255.0) ** gamma) * 255.0)) for i in range(256)],
+        dtype=np.uint8,
+    )
+    lifted = cv2.LUT(frame.astype(np.uint8, copy=False), lut)
+
+    if lifted.ndim == 3 and lifted.shape[2] == 3:
+        lab = cv2.cvtColor(lifted, cv2.COLOR_BGR2LAB)
+        l_chan, a_chan, b_chan = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        l_chan = clahe.apply(l_chan)
+        return cv2.cvtColor(cv2.merge((l_chan, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+    return lifted
+
+
 def encode_frame_for_vlm(frame: np.ndarray) -> str:
     """Resize BGR/RGB OpenCV frame in memory to 384x384 and JPEG-encode (q=80) to base64."""
     if frame is None or frame.size == 0:
         raise ValueError("Cannot encode empty frame")
-    resized = cv2.resize(frame, VLM_IMAGE_SIZE, interpolation=cv2.INTER_AREA)
+    enhanced = _enhance_low_light(frame)
+    resized = cv2.resize(enhanced, VLM_IMAGE_SIZE, interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(
         ".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), VLM_JPEG_QUALITY]
     )
@@ -348,12 +372,27 @@ class OllamaJudge:
         self._model_warm = True
         latency_ms = (time.perf_counter() - t0) * 1000.0
         content = ""
+        prompt_eval_count = None
         if isinstance(data, dict):
+            prompt_eval_count = data.get("prompt_eval_count")
             msg = data.get("message")
             if isinstance(msg, dict):
                 content = str(msg.get("content", ""))
             elif "response" in data:
                 content = str(data.get("response", ""))
+
+        lower_content = content.lower()
+        if (
+            isinstance(prompt_eval_count, int)
+            and prompt_eval_count < 150
+            and ("provide an image" in lower_content or "upload the image" in lower_content)
+        ):
+            return JudgeResult(
+                distracted=False,
+                reason=f"Model '{self.model}' ignored image",
+                latency_ms=latency_ms,
+                error="vision_not_processed",
+            )
 
         distracted, reason = parse_judge_response(content)
         return JudgeResult(

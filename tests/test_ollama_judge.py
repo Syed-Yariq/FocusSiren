@@ -153,15 +153,19 @@ def test_health_check_and_localhost_restriction() -> None:
     assert health.reachable is True
     assert health.model_available is True
 
-    # Model missing -> recommends best installed vision model
+    # Model missing -> recommends working installed vision model (llava ahead of gemma4:e4b,
+    # and gemma4:e2b preferred whenever present)
     session.get.return_value = _mock_response(
         {"models": [{"name": "gemma4:e4b"}, {"name": "llava:latest"}]}
     )
     health2 = judge.check_health()
     assert health2.reachable is True
     assert health2.model_available is False
-    assert health2.recommended_model == "gemma4:e4b"
-    assert pick_best_installed_vision_model(["llava:latest", "gemma4:e4b"]) == "gemma4:e4b"
+    assert health2.recommended_model == "llava:latest"
+    assert pick_best_installed_vision_model(["gemma4:e4b", "llava:latest"]) == "llava:latest"
+    assert (
+        pick_best_installed_vision_model(["llava:latest", "gemma4:e2b"]) == "gemma4:e2b"
+    )
 
 
 def test_cold_start_timeout_switches_to_strict_warm_timeout_after_first_call() -> None:
@@ -206,6 +210,25 @@ def test_auto_fallback_on_404_switches_to_installed_model_and_retries() -> None:
     assert res.distracted is True
     assert res.reason == "Holding smartphone"
     assert res.error is None
-    assert judge.model == "gemma4:e4b"
+    assert judge.model == "llava:latest"
     assert session.post.call_count == 2
-    assert session.post.call_args_list[1].kwargs["json"]["model"] == "gemma4:e4b"
+    assert session.post.call_args_list[1].kwargs["json"]["model"] == "llava:latest"
+
+
+def test_encode_frame_brightens_dark_frame_in_memory() -> None:
+    dark = np.full((480, 640, 3), 25, dtype=np.uint8)
+    b64_dark = encode_frame_for_vlm(dark)
+    decoded_dark = cv2.imdecode(
+        np.frombuffer(base64.b64decode(b64_dark), dtype=np.uint8), cv2.IMREAD_COLOR
+    )
+    assert decoded_dark is not None
+    assert decoded_dark.shape[:2] == (384, 384)
+    assert float(decoded_dark.mean()) > 55.0
+
+    normal = np.full((480, 640, 3), 128, dtype=np.uint8)
+    b64_norm = encode_frame_for_vlm(normal)
+    decoded_norm = cv2.imdecode(
+        np.frombuffer(base64.b64decode(b64_norm), dtype=np.uint8), cv2.IMREAD_COLOR
+    )
+    assert decoded_norm is not None
+    assert 124.0 <= float(decoded_norm.mean()) <= 132.0
