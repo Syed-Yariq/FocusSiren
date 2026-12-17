@@ -1,0 +1,309 @@
+"""Stage 2 Local Ollama Vision Judge (gemma4:e2b).
+
+Communicates strictly with the local Ollama server (http://localhost:11434).
+Frames are resized to 384x384 and JPEG-encoded in memory only — never written to disk.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+import cv2
+import numpy as np
+import requests
+
+
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_MODEL = "gemma4:e2b"
+DEFAULT_KEEP_ALIVE = "2m"
+DEFAULT_TIMEOUT_S = 8.0
+VLM_IMAGE_SIZE = (384, 384)
+VLM_JPEG_QUALITY = 80
+
+SYSTEM_PROMPT = (
+    "You are FocusSiren, a strict privacy-first study distraction classifier. "
+    "Examine the webcam image and determine ONLY whether the user is distracted "
+    "by a smartphone or doomscrolling.\n\n"
+    "EXPLICIT ALLOWLIST (ALWAYS return {\"distracted\": false}):\n"
+    "- Holding a pen, pencil, or stylus\n"
+    "- Looking down to write in a notebook or read a textbook or paper\n"
+    "- Using a calculator, keyboard, or mouse\n"
+    "- Drinking from a mug, cup, or water bottle\n"
+    "- Resting chin or head on hand while thinking\n"
+    "- Working normally at a desk or monitor\n\n"
+    "BIAS TOWARD INNOCENCE:\n"
+    "- Return {\"distracted\": true} ONLY if a smartphone is clearly visible in "
+    "hand/view OR there is unmistakable phone-scrolling posture.\n"
+    "- If the image is blurry, dark, partially occluded, or ambiguous in any way, "
+    "ALWAYS return {\"distracted\": false}.\n\n"
+    "OUTPUT FORMAT:\n"
+    "Respond strictly with a single JSON object and nothing else:\n"
+    "{\"distracted\": true/false, \"reason\": \"short 5-word description\"}"
+)
+
+USER_PROMPT = (
+    "Is the user distracted by a smartphone or doomscrolling? "
+    "Follow the allowlist and bias toward innocence. Output strict JSON only."
+)
+
+
+@dataclass
+class JudgeResult:
+    distracted: bool
+    reason: str
+    latency_ms: float = 0.0
+    error: Optional[str] = None
+
+
+@dataclass
+class OllamaHealth:
+    reachable: bool
+    model_available: bool
+    available_models: list[str] = field(default_factory=list)
+    message: str = ""
+
+
+def _validate_localhost_url(url: str) -> str:
+    parsed = urlparse(url.rstrip("/"))
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in (
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ):
+        raise ValueError(
+            f"FocusSiren is 100% local and only permits localhost Ollama URLs; got {url!r}"
+        )
+    return url.rstrip("/")
+
+
+def encode_frame_for_vlm(frame: np.ndarray) -> str:
+    """Resize BGR/RGB OpenCV frame in memory to 384x384 and JPEG-encode (q=80) to base64."""
+    if frame is None or frame.size == 0:
+        raise ValueError("Cannot encode empty frame")
+    resized = cv2.resize(frame, VLM_IMAGE_SIZE, interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(
+        ".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), VLM_JPEG_QUALITY]
+    )
+    if not ok:
+        raise RuntimeError("Failed to JPEG-encode frame in memory")
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def parse_judge_response(raw_text: str) -> tuple[bool, str]:
+    """Safely parse strict JSON from VLM output, defaulting to distracted=False on error."""
+    if not raw_text or not isinstance(raw_text, str):
+        return False, "Empty model response"
+
+    cleaned = raw_text.strip()
+
+    # Strip markdown code fences if the model wrapped JSON anyway
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    elif not cleaned.startswith("{"):
+        # Attempt to locate the first JSON object inside surrounding prose
+        brace_match = re.search(r"\{.*?\}", cleaned, flags=re.DOTALL)
+        if brace_match:
+            cleaned = brace_match.group(0).strip()
+
+    try:
+        data = json.loads(cleaned)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return False, "Unparseable model JSON"
+
+    if not isinstance(data, dict):
+        return False, "Invalid JSON structure"
+
+    raw_distracted = data.get("distracted", False)
+    if isinstance(raw_distracted, bool):
+        distracted = raw_distracted
+    elif isinstance(raw_distracted, str):
+        distracted = raw_distracted.strip().lower() == "true"
+    else:
+        distracted = False
+
+    raw_reason = data.get("reason", "")
+    reason = str(raw_reason).strip() if raw_reason is not None else ""
+    if not reason:
+        reason = "Phone distraction" if distracted else "Focused on task"
+    # Keep reason concise
+    if len(reason) > 80:
+        reason = reason[:77].rstrip() + "..."
+
+    return distracted, reason
+
+
+class OllamaJudge:
+    """Local Ollama HTTP client for on-demand vision distraction checks."""
+
+    def __init__(
+        self,
+        base_url: str = DEFAULT_OLLAMA_URL,
+        model: str = DEFAULT_MODEL,
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        keep_alive: str = DEFAULT_KEEP_ALIVE,
+        session: Optional[requests.Session] = None,
+    ) -> None:
+        self.base_url: str = _validate_localhost_url(base_url)
+        self.model: str = model
+        self.timeout_s: float = timeout_s
+        self.keep_alive: str = keep_alive
+        self._session: requests.Session = session or requests.Session()
+
+    def build_chat_payload(self, image_b64: str) -> dict[str, Any]:
+        """Build the exact Ollama /api/chat request payload."""
+        return {
+            "model": self.model,
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "keep_alive": self.keep_alive,
+            "options": {
+                "num_ctx": 2048,
+                "temperature": 0.0,
+            },
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": USER_PROMPT,
+                    "images": [image_b64],
+                },
+            ],
+        }
+
+    def check_health(self, timeout_s: float = 3.0) -> OllamaHealth:
+        """Ping /api/tags to verify Ollama is running and the configured model exists."""
+        url = f"{self.base_url}/api/tags"
+        try:
+            resp = self._session.get(url, timeout=timeout_s)
+            resp.raise_for_status()
+            payload = resp.json()
+        except requests.RequestException as exc:
+            return OllamaHealth(
+                reachable=False,
+                model_available=False,
+                message=f"Ollama offline at {self.base_url} ({exc.__class__.__name__})",
+            )
+        except ValueError:
+            return OllamaHealth(
+                reachable=True,
+                model_available=False,
+                message="Ollama returned invalid /api/tags JSON",
+            )
+
+        models_raw = payload.get("models", []) if isinstance(payload, dict) else []
+        names = [
+            str(m.get("name", ""))
+            for m in models_raw
+            if isinstance(m, dict) and m.get("name")
+        ]
+
+        target = self.model.strip()
+        found = any(
+            name == target or name == f"{target}:latest" or name.split(":")[0] == target
+            for name in names
+        )
+        if found:
+            return OllamaHealth(
+                reachable=True,
+                model_available=True,
+                available_models=names,
+                message=f"Ollama ready ({self.model})",
+            )
+
+        return OllamaHealth(
+            reachable=True,
+            model_available=False,
+            available_models=names,
+            message=f"Model '{self.model}' not found. Run: ollama pull {self.model}",
+        )
+
+    def judge_frame(self, frame: np.ndarray) -> JudgeResult:
+        """Encode frame in memory and query local Ollama /api/chat with strict timeout."""
+        t0 = time.perf_counter()
+        try:
+            image_b64 = encode_frame_for_vlm(frame)
+        except Exception as exc:
+            return JudgeResult(
+                distracted=False,
+                reason="Frame encoding skipped",
+                latency_ms=0.0,
+                error=str(exc),
+            )
+
+        return self.judge_base64(image_b64, start_time=t0)
+
+    def judge_base64(
+        self, image_b64: str, start_time: Optional[float] = None
+    ) -> JudgeResult:
+        """Send an already-encoded 384x384 JPEG base64 frame to Ollama /api/chat."""
+        t0 = start_time if start_time is not None else time.perf_counter()
+        url = f"{self.base_url}/api/chat"
+        payload = self.build_chat_payload(image_b64)
+
+        try:
+            resp = self._session.post(url, json=payload, timeout=self.timeout_s)
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.Timeout:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return JudgeResult(
+                distracted=False,
+                reason="Ollama request timed out",
+                latency_ms=latency_ms,
+                error="timeout",
+            )
+        except requests.RequestException as exc:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return JudgeResult(
+                distracted=False,
+                reason="Ollama connection failed",
+                latency_ms=latency_ms,
+                error=str(exc),
+            )
+        except ValueError as exc:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return JudgeResult(
+                distracted=False,
+                reason="Invalid HTTP JSON body",
+                latency_ms=latency_ms,
+                error=str(exc),
+            )
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        content = ""
+        if isinstance(data, dict):
+            msg = data.get("message")
+            if isinstance(msg, dict):
+                content = str(msg.get("content", ""))
+            elif "response" in data:
+                content = str(data.get("response", ""))
+
+        distracted, reason = parse_judge_response(content)
+        return JudgeResult(
+            distracted=distracted,
+            reason=reason,
+            latency_ms=latency_ms,
+            error=None,
+        )
+
+    def unload_model(self, timeout_s: float = 5.0) -> bool:
+        """Immediately unload the model from GPU VRAM by sending keep_alive=0."""
+        url = f"{self.base_url}/api/chat"
+        payload = {
+            "model": self.model,
+            "keep_alive": 0,
+        }
+        try:
+            resp = self._session.post(url, json=payload, timeout=timeout_s)
+            resp.raise_for_status()
+            return True
+        except requests.RequestException:
+            return False

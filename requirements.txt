@@ -1,0 +1,9 @@
+PyQt6>=6.6.0
+opencv-python>=4.9.0
+mediapipe>=0.10.14
+requests>=2.31.0
+pygame-ce>=2.5.0
+numpy>=1.26.0
+pyttsx3>=2.90
+psutil>=5.9.8
+pytest>=8.0.0
