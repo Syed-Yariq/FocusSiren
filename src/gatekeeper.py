@@ -1,7 +1,8 @@
-"""Stage 1 MediaPipe Face Landmarker Gatekeeper (CPU-only, ~3 FPS).
+"""Stage 1 MediaPipe Gatekeeper: Face Landmarker (calibrated pitch/yaw) + Hand Landmarker.
 
-Runs on a background QThread during active Focus sessions.
-Tracks head pitch (looking down), head yaw (looking away), and face presence.
+Runs on a background QThread during active Focus sessions (~3 FPS, CPU-only).
+Supports angled/vertical-monitor webcams via baseline pose calibration and
+Pitch-Only Multi-Monitor mode, plus MediaPipe HandLandmarker phone-grip detection.
 NEVER triggers the alarm directly — only flags suspicious posture after >= 1.5s
 continuously and provides fresh in-memory frames for Stage 2 Ollama verification.
 """
@@ -13,7 +14,7 @@ import os
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -26,21 +27,19 @@ from PyQt6.QtGui import QImage
 DEFAULT_FPS = 3.0
 DEFAULT_SUSPICIOUS_HOLD_S = 1.5
 DEFAULT_FALLBACK_INTERVAL_S = 10.0
-DEFAULT_PITCH_DOWN_THRESHOLD_DEG = 16.0
-DEFAULT_YAW_AWAY_THRESHOLD_DEG = 26.0
+DEFAULT_PITCH_DROP_THRESHOLD_DEG = 12.0
+DEFAULT_YAW_AWAY_THRESHOLD_DEG = 35.0
 FACE_LANDMARKER_FILENAME = "face_landmarker.task"
+HAND_LANDMARKER_FILENAME = "hand_landmarker.task"
 
 # Canonical 3D face model points (mm) for solvePnP head-pose estimation
-# Indices match MediaPipe 468/478 Face Landmarker topology:
-# 1: nose tip, 152: chin, 33: right eye outer, 263: left eye outer,
-# 61: right mouth corner, 291: left mouth corner
 _LANDMARK_IDS = (1, 152, 33, 263, 61, 291)
 _MODEL_POINTS_3D = np.array(
     [
         (0.0, 0.0, 0.0),          # Nose tip
         (0.0, -330.0, -65.0),     # Chin
-        (-225.0, 170.0, -135.0),  # Right eye outer corner (image left)
-        (225.0, 170.0, -135.0),   # Left eye outer corner (image right)
+        (-225.0, 170.0, -135.0),  # Right eye outer corner
+        (225.0, 170.0, -135.0),   # Left eye outer corner
         (-150.0, -150.0, -125.0), # Right mouth corner
         (150.0, -150.0, -125.0),  # Left mouth corner
     ],
@@ -51,8 +50,15 @@ _MODEL_POINTS_3D = np.array(
 @dataclass
 class PoseStatus:
     face_present: bool = False
-    pitch_deg: float = 0.0  # negative = looking down, positive = looking up
-    yaw_deg: float = 0.0    # negative = left, positive = right
+    pitch_deg: float = 0.0       # raw pitch (negative = looking down)
+    yaw_deg: float = 0.0         # raw yaw
+    rel_pitch_deg: float = 0.0   # pitch relative to calibrated baseline
+    rel_yaw_deg: float = 0.0     # yaw relative to calibrated baseline
+    baseline_pitch_deg: float = 0.0
+    baseline_yaw_deg: float = 0.0
+    calibrated: bool = False
+    hand_phone_pose: bool = False
+    hands_detected: int = 0
     is_suspicious: bool = False
     suspicious_reason: str = "Focused"
     suspicious_duration_s: float = 0.0
@@ -70,12 +76,7 @@ def resolve_asset_path(filename: str) -> Path:
 
 
 def rotation_matrix_to_pitch_yaw(rot_mat: np.ndarray) -> tuple[float, float]:
-    """Extract (pitch_deg, yaw_deg) from a 3x3 rotation matrix.
-
-    Returns angles in degrees where:
-      - pitch_deg < 0 means looking down
-      - abs(yaw_deg) > 0 means looking left/right away from camera
-    """
+    """Extract (pitch_deg, yaw_deg) from a 3x3 rotation matrix."""
     sy = math.sqrt(float(rot_mat[0, 0]) ** 2 + float(rot_mat[1, 0]) ** 2)
     singular = sy < 1e-6
     if not singular:
@@ -92,12 +93,7 @@ def estimate_head_pose_from_landmarks(
     img_width: int,
     img_height: int,
 ) -> tuple[float, float]:
-    """Estimate (pitch_deg, yaw_deg) from normalized 2D face landmarks.
-
-    Uses OpenCV solvePnP on 6 canonical facial landmarks, combined with a
-    lightweight vertical eye-nose-chin ratio guard for reliable downward-gaze
-    detection across varying camera placements.
-    """
+    """Estimate (pitch_deg, yaw_deg) from normalized 2D face landmarks."""
     if len(landmarks_norm) <= max(_LANDMARK_IDS):
         return 0.0, 0.0
 
@@ -132,9 +128,7 @@ def estimate_head_pose_from_landmarks(
         return 0.0, 0.0
 
     rot_mat, _ = cv2.Rodrigues(rvec)
-    # Extract Euler angles via RQDecomp3x3 (degrees)
     angles, *_ = cv2.RQDecomp3x3(rot_mat)
-    # Normalize angle wrap-around near +/-180 deg from OpenCV camera axes
     pitch_deg = float(angles[0])
     yaw_deg = float(angles[1])
     if pitch_deg > 90.0:
@@ -142,50 +136,114 @@ def estimate_head_pose_from_landmarks(
     elif pitch_deg < -90.0:
         pitch_deg += 180.0
 
-    # Convention: negative pitch = looking down, positive = looking up
-    # In OpenCV image coordinates (+y downward), nodding chin down tilts nose
-    # lower relative to eye midpoint; align sign using landmark geometry.
     nose_y = image_points[0][1]
     eye_mid_y = 0.5 * (image_points[2][1] + image_points[3][1])
     chin_y = image_points[1][1]
     face_h = max(chin_y - eye_mid_y, 1.0)
-    nose_ratio = (nose_y - eye_mid_y) / face_h  # ~0.42 straight ahead, >0.55 looking down
-
-    # Convert nose ratio deviation into a gentle sanity-check pitch signal
-    # (Straight ahead ~0.42 -> 0 deg; looking down ~0.62 -> -25 deg)
+    nose_ratio = (nose_y - eye_mid_y) / face_h
     ratio_pitch_deg = (0.42 - nose_ratio) * 125.0
 
-    # Align solvePnP pitch sign with nose-ratio direction if inverted
     if abs(ratio_pitch_deg) > 8.0 and (pitch_deg * ratio_pitch_deg) < 0:
         pitch_deg = -pitch_deg
 
-    # Blend gently so extreme solvePnP jitter cannot cause false flips
     blended_pitch = 0.65 * pitch_deg + 0.35 * ratio_pitch_deg
     return float(np.clip(blended_pitch, -75.0, 75.0)), float(np.clip(yaw_deg, -85.0, 85.0))
 
 
-class _FacePoseDetector:
-    """Wrapper supporting MediaPipe Tasks FaceLandmarker (primary) with fallbacks."""
+def classify_phone_hand_landmarks(
+    hands_norm: list[list[tuple[float, float]]],
+) -> tuple[bool, list[tuple[float, float, float, float]]]:
+    """Detect whether raised hand landmarks resemble a phone-holding/scrolling grip.
 
-    def __init__(self, model_path: Optional[Path] = None) -> None:
+    Returns (is_phone_grip, normalized_bboxes[(x1, y1, x2, y2), ...]).
+    Stage 1 only flags suspicious posture for Stage 2 Ollama verification — it
+    never triggers the alarm by itself.
+    """
+    if not hands_norm:
+        return False, []
+
+    valid_boxes: list[tuple[float, float, float, float]] = []
+    curled_hands = 0
+
+    for lms in hands_norm:
+        if len(lms) < 21:
+            continue
+        xs = [p[0] for p in lms]
+        ys = [p[1] for p in lms]
+        x1, x2 = min(xs), max(xs)
+        y1, y2 = min(ys), max(ys)
+        bw = x2 - x1
+        bh = y2 - y1
+
+        # Ignore tiny edge noise
+        if max(bw, bh) < 0.08:
+            continue
+
+        valid_boxes.append((x1, y1, x2, y2))
+
+        # Check curled/cradling grip: distance from fingertips (8, 12, 16, 20) to
+        # wrist (0) vs MCP knuckles (5, 9, 13, 17) to wrist (0), or thumb (4)
+        # positioned near index/middle fingers (scrolling/holding posture).
+        wrist = lms[0]
+        mcp_dists = []
+        tip_dists = []
+        for mcp_i, tip_i in ((5, 8), (9, 12), (13, 16), (17, 20)):
+            dm = math.hypot(lms[mcp_i][0] - wrist[0], lms[mcp_i][1] - wrist[1])
+            dt = math.hypot(lms[tip_i][0] - wrist[0], lms[tip_i][1] - wrist[1])
+            mcp_dists.append(dm)
+            tip_dists.append(dt)
+
+        avg_mcp = sum(mcp_dists) / 4.0
+        avg_tip = sum(tip_dists) / 4.0
+        curl_ratio = avg_tip / max(avg_mcp, 1e-4)
+
+        # Open flat palm has curl_ratio ~1.8-2.1; holding/scrolling a phone curls
+        # fingers inward (curl_ratio < 1.68) OR hand is held upright in torso/chest zone.
+        center_y = 0.5 * (y1 + y2)
+        in_phone_zone = 0.25 <= center_y <= 0.98
+        if in_phone_zone and (curl_ratio < 1.72 or len(hands_norm) >= 2):
+            curled_hands += 1
+
+    # Two raised hands in frame OR at least one hand in phone-grip zone
+    is_phone_grip = (len(valid_boxes) >= 2) or (curled_hands >= 1)
+    return is_phone_grip, valid_boxes
+
+
+class _FacePoseDetector:
+    """MediaPipe Tasks FaceLandmarker + HandLandmarker (CPU delegate) with fallbacks."""
+
+    def __init__(
+        self,
+        face_model_path: Optional[Path] = None,
+        hand_model_path: Optional[Path] = None,
+    ) -> None:
         self.backend_name: str = "none"
+        self.hand_backend_ready: bool = False
+        self._mp = None
         self._landmarker = None
+        self._hand_landmarker = None
         self._legacy_mesh = None
         self._haar = None
-        self._init_backend(model_path)
+        self._init_backends(face_model_path, hand_model_path)
 
-    def _init_backend(self, model_path: Optional[Path]) -> None:
-        task_file = model_path or resolve_asset_path(FACE_LANDMARKER_FILENAME)
+    def _init_backends(
+        self,
+        face_model_path: Optional[Path],
+        hand_model_path: Optional[Path],
+    ) -> None:
+        face_task = face_model_path or resolve_asset_path(FACE_LANDMARKER_FILENAME)
+        hand_task = hand_model_path or resolve_asset_path(HAND_LANDMARKER_FILENAME)
 
-        # 1. Preferred: MediaPipe Tasks FaceLandmarker (CPU delegate)
+        # 1. Preferred: MediaPipe Tasks FaceLandmarker + HandLandmarker
         try:
             import mediapipe as mp
             from mediapipe.tasks import python as mp_python
             from mediapipe.tasks.python import vision as mp_vision
 
-            if task_file.is_file():
+            self._mp = mp
+            if face_task.is_file():
                 options = mp_vision.FaceLandmarkerOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(task_file)),
+                    base_options=mp_python.BaseOptions(model_asset_path=str(face_task)),
                     running_mode=mp_vision.RunningMode.IMAGE,
                     num_faces=1,
                     min_face_detection_confidence=0.45,
@@ -194,13 +252,28 @@ class _FacePoseDetector:
                     output_facial_transformation_matrixes=True,
                 )
                 self._landmarker = mp_vision.FaceLandmarker.create_from_options(options)
-                self._mp = mp
                 self.backend_name = "mediapipe_tasks"
+
+            if hand_task.is_file():
+                hand_opts = mp_vision.HandLandmarkerOptions(
+                    base_options=mp_python.BaseOptions(model_asset_path=str(hand_task)),
+                    running_mode=mp_vision.RunningMode.IMAGE,
+                    num_hands=2,
+                    min_hand_detection_confidence=0.45,
+                    min_hand_presence_confidence=0.45,
+                    min_tracking_confidence=0.45,
+                )
+                self._hand_landmarker = mp_vision.HandLandmarker.create_from_options(
+                    hand_opts
+                )
+                self.hand_backend_ready = True
+
+            if self._landmarker is not None:
                 return
         except Exception:
             self._landmarker = None
 
-        # 2. Fallback: Legacy mediapipe.solutions.face_mesh (older mediapipe versions)
+        # 2. Fallback: Legacy mediapipe.solutions.face_mesh
         try:
             import mediapipe as mp
 
@@ -217,7 +290,7 @@ class _FacePoseDetector:
         except Exception:
             self._legacy_mesh = None
 
-        # 3. Last-resort fallback: OpenCV Haar cascade (presence detection only)
+        # 3. Last-resort fallback: OpenCV Haar cascade
         try:
             cascade_path = os.path.join(
                 cv2.data.haarcascades, "haarcascade_frontalface_default.xml"
@@ -228,71 +301,97 @@ class _FacePoseDetector:
         except Exception:
             self._haar = None
 
-    def detect(self, frame_bgr: np.ndarray) -> tuple[bool, float, float]:
-        """Return (face_present, pitch_deg, yaw_deg) for a BGR frame."""
+    def detect(
+        self, frame_bgr: np.ndarray, detect_hands: bool = True
+    ) -> tuple[bool, float, float, bool, list[tuple[float, float, float, float]]]:
+        """Return (face_present, pitch_deg, yaw_deg, hand_phone_pose, hand_boxes)."""
         h, w = frame_bgr.shape[:2]
         frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        mp_image = None
 
-        if self._landmarker is not None:
+        face_present = False
+        pitch_deg = 0.0
+        yaw_deg = 0.0
+        hand_phone_pose = False
+        hand_boxes: list[tuple[float, float, float, float]] = []
+
+        if self._mp is not None and (
+            self._landmarker is not None or (detect_hands and self._hand_landmarker is not None)
+        ):
             mp_image = self._mp.Image(
                 image_format=self._mp.ImageFormat.SRGB,
                 data=np.ascontiguousarray(frame_rgb),
             )
+
+        # Face landmarks & head pose
+        if self._landmarker is not None and mp_image is not None:
             result = self._landmarker.detect(mp_image)
-            if not result.face_landmarks:
-                return False, 0.0, 0.0
-
-            lms = [(lm.x, lm.y) for lm in result.face_landmarks[0]]
-            # Prefer MediaPipe 4x4 facial transformation matrix if returned
-            if result.facial_transformation_matrixes:
-                mat = np.asarray(result.facial_transformation_matrixes[0], dtype=np.float64)
-                if mat.shape == (4, 4):
-                    pitch, yaw = rotation_matrix_to_pitch_yaw(mat[:3, :3])
-                    # Cross-check downward pitch sign with landmark estimate
-                    lm_pitch, lm_yaw = estimate_head_pose_from_landmarks(lms, w, h)
-                    if abs(lm_pitch) > 8.0 and (pitch * lm_pitch) < 0:
-                        pitch = -pitch
-                    return True, float(np.clip(pitch, -75.0, 75.0)), float(np.clip(yaw, -85.0, 85.0))
-            pitch, yaw = estimate_head_pose_from_landmarks(lms, w, h)
-            return True, pitch, yaw
-
-        if self._legacy_mesh is not None:
+            if result.face_landmarks:
+                face_present = True
+                lms = [(lm.x, lm.y) for lm in result.face_landmarks[0]]
+                if result.facial_transformation_matrixes:
+                    mat = np.asarray(
+                        result.facial_transformation_matrixes[0], dtype=np.float64
+                    )
+                    if mat.shape == (4, 4):
+                        p, y = rotation_matrix_to_pitch_yaw(mat[:3, :3])
+                        lm_p, _ = estimate_head_pose_from_landmarks(lms, w, h)
+                        if abs(lm_p) > 8.0 and (p * lm_p) < 0:
+                            p = -p
+                        pitch_deg = float(np.clip(p, -75.0, 75.0))
+                        yaw_deg = float(np.clip(y, -85.0, 85.0))
+                    else:
+                        pitch_deg, yaw_deg = estimate_head_pose_from_landmarks(lms, w, h)
+                else:
+                    pitch_deg, yaw_deg = estimate_head_pose_from_landmarks(lms, w, h)
+        elif self._legacy_mesh is not None:
             result = self._legacy_mesh.process(frame_rgb)
-            if not result.multi_face_landmarks:
-                return False, 0.0, 0.0
-            lms = [(lm.x, lm.y) for lm in result.multi_face_landmarks[0].landmark]
-            pitch, yaw = estimate_head_pose_from_landmarks(lms, w, h)
-            return True, pitch, yaw
-
-        if self._haar is not None:
+            if result.multi_face_landmarks:
+                face_present = True
+                lms = [(lm.x, lm.y) for lm in result.multi_face_landmarks[0].landmark]
+                pitch_deg, yaw_deg = estimate_head_pose_from_landmarks(lms, w, h)
+        elif self._haar is not None:
             gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-            faces = self._haar.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=4, minSize=(60, 60))
-            return len(faces) > 0, 0.0, 0.0
+            faces = self._haar.detectMultiScale(
+                gray, scaleFactor=1.2, minNeighbors=4, minSize=(60, 60)
+            )
+            face_present = len(faces) > 0
 
-        return False, 0.0, 0.0
+        # Hand landmarks (phone-grip posture cue)
+        if detect_hands and self._hand_landmarker is not None and mp_image is not None:
+            try:
+                hand_res = self._hand_landmarker.detect(mp_image)
+                if hand_res.hand_landmarks:
+                    hands_norm = [
+                        [(lm.x, lm.y) for lm in hand] for hand in hand_res.hand_landmarks
+                    ]
+                    hand_phone_pose, hand_boxes = classify_phone_hand_landmarks(
+                        hands_norm
+                    )
+            except Exception:
+                hand_phone_pose = False
+                hand_boxes = []
+
+        return face_present, pitch_deg, yaw_deg, hand_phone_pose, hand_boxes
 
     def close(self) -> None:
-        if self._landmarker is not None:
-            try:
-                self._landmarker.close()
-            except Exception:
-                pass
-            self._landmarker = None
-        if self._legacy_mesh is not None:
-            try:
-                self._legacy_mesh.close()
-            except Exception:
-                pass
-            self._legacy_mesh = None
+        for attr in ("_landmarker", "_hand_landmarker", "_legacy_mesh"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
 
 class GatekeeperThread(QThread):
-    """Background webcam + MediaPipe head-pose monitor throttled to ~3 FPS."""
+    """Background webcam + MediaPipe Face & Hand monitor throttled to ~3 FPS."""
 
-    posture_updated = pyqtSignal(object)         # PoseStatus
-    suspicious_posture = pyqtSignal(object, object)  # (frame_bgr, PoseStatus)
-    fallback_check = pyqtSignal(object, object)      # (frame_bgr, PoseStatus)
-    preview_frame = pyqtSignal(object, object)       # (QImage, PoseStatus)
+    posture_updated = pyqtSignal(object)              # PoseStatus
+    suspicious_posture = pyqtSignal(object, object)   # (frame_bgr, PoseStatus)
+    fallback_check = pyqtSignal(object, object)       # (frame_bgr, PoseStatus)
+    preview_frame = pyqtSignal(object, object)        # (QImage, PoseStatus)
     camera_error = pyqtSignal(str)
 
     def __init__(
@@ -301,8 +400,12 @@ class GatekeeperThread(QThread):
         fps: float = DEFAULT_FPS,
         suspicious_hold_s: float = DEFAULT_SUSPICIOUS_HOLD_S,
         fallback_interval_s: float = DEFAULT_FALLBACK_INTERVAL_S,
-        pitch_down_threshold_deg: float = DEFAULT_PITCH_DOWN_THRESHOLD_DEG,
+        pitch_drop_threshold_deg: float = DEFAULT_PITCH_DROP_THRESHOLD_DEG,
         yaw_away_threshold_deg: float = DEFAULT_YAW_AWAY_THRESHOLD_DEG,
+        ignore_yaw: bool = True,
+        detect_hands: bool = True,
+        baseline_pitch_deg: Optional[float] = None,
+        baseline_yaw_deg: Optional[float] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -310,13 +413,30 @@ class GatekeeperThread(QThread):
         self.fps = max(1.0, fps)
         self.suspicious_hold_s = suspicious_hold_s
         self.fallback_interval_s = fallback_interval_s
-        self.pitch_down_threshold_deg = pitch_down_threshold_deg
+        self.pitch_drop_threshold_deg = pitch_drop_threshold_deg
         self.yaw_away_threshold_deg = yaw_away_threshold_deg
+        self.ignore_yaw = ignore_yaw
+        self.detect_hands = detect_hands
+
+        self._baseline_pitch: Optional[float] = baseline_pitch_deg
+        self._baseline_yaw: Optional[float] = baseline_yaw_deg
+        self._calibrate_requested = threading.Event()
+        if baseline_pitch_deg is None:
+            # Auto-calibrate on the first few detected face frames so angled/vertical
+            # monitor webcams (e.g. -20 to -50 deg) work seamlessly out of the box.
+            self._calibrate_requested.set()
 
         self._stop_event = threading.Event()
         self._preview_enabled = False
         self._frame_lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
+
+    def request_calibration(self) -> None:
+        """Recalibrate baseline focused pitch/yaw using the next few face frames."""
+        self._calibrate_requested.set()
+
+    def get_baseline(self) -> tuple[Optional[float], Optional[float]]:
+        return self._baseline_pitch, self._baseline_yaw
 
     def set_preview_enabled(self, enabled: bool) -> None:
         self._preview_enabled = bool(enabled)
@@ -324,15 +444,21 @@ class GatekeeperThread(QThread):
     def update_thresholds(
         self,
         fallback_interval_s: Optional[float] = None,
-        pitch_down_threshold_deg: Optional[float] = None,
+        pitch_drop_threshold_deg: Optional[float] = None,
         yaw_away_threshold_deg: Optional[float] = None,
+        ignore_yaw: Optional[bool] = None,
+        detect_hands: Optional[bool] = None,
     ) -> None:
         if fallback_interval_s is not None:
             self.fallback_interval_s = max(2.0, float(fallback_interval_s))
-        if pitch_down_threshold_deg is not None:
-            self.pitch_down_threshold_deg = max(5.0, float(pitch_down_threshold_deg))
+        if pitch_drop_threshold_deg is not None:
+            self.pitch_drop_threshold_deg = max(4.0, float(pitch_drop_threshold_deg))
         if yaw_away_threshold_deg is not None:
             self.yaw_away_threshold_deg = max(10.0, float(yaw_away_threshold_deg))
+        if ignore_yaw is not None:
+            self.ignore_yaw = bool(ignore_yaw)
+        if detect_hands is not None:
+            self.detect_hands = bool(detect_hands)
 
     def get_latest_frame(self) -> Optional[np.ndarray]:
         """Return a thread-safe copy of the most recent webcam frame in memory."""
@@ -367,36 +493,56 @@ class GatekeeperThread(QThread):
         return None
 
     def _classify_posture(
-        self, face_present: bool, pitch_deg: float, yaw_deg: float
+        self,
+        face_present: bool,
+        rel_pitch_deg: float,
+        rel_yaw_deg: float,
+        hand_phone_pose: bool,
     ) -> tuple[bool, str]:
+        if hand_phone_pose:
+            return True, "Hand in phone posture"
         if not face_present:
             return True, "No face detected"
-        if pitch_deg <= -self.pitch_down_threshold_deg:
-            return True, f"Looking down ({pitch_deg:.0f}°)"
-        if abs(yaw_deg) >= self.yaw_away_threshold_deg:
-            return True, f"Looking away ({yaw_deg:+.0f}°)"
+        if rel_pitch_deg <= -self.pitch_drop_threshold_deg:
+            return True, f"Looking down (Δ{rel_pitch_deg:+.0f}°)"
+        if not self.ignore_yaw and abs(rel_yaw_deg) >= self.yaw_away_threshold_deg:
+            return True, f"Looking away (Δ{rel_yaw_deg:+.0f}°)"
         return False, "Focused posture"
 
     @staticmethod
-    def _build_preview_qimage(frame_bgr: np.ndarray, status: PoseStatus) -> QImage:
+    def _build_preview_qimage(
+        frame_bgr: np.ndarray,
+        status: PoseStatus,
+        hand_boxes: list[tuple[float, float, float, float]],
+    ) -> QImage:
         preview = cv2.resize(frame_bgr, (320, 240), interpolation=cv2.INTER_AREA)
-        # Subtle dark header bar for readable head-pose status overlay
+
+        # Draw subtle hand boxes when hands are detected
+        for x1, y1, x2, y2 in hand_boxes:
+            p1 = (int(x1 * 320), int(y1 * 240))
+            p2 = (int(x2 * 320), int(y2 * 240))
+            box_color = (90, 175, 245) if status.hand_phone_pose else (110, 195, 135)
+            cv2.rectangle(preview, p1, p2, box_color, 1)
+
         overlay = preview.copy()
-        cv2.rectangle(overlay, (0, 0), (320, 44), (18, 19, 22), -1)
-        cv2.addWeighted(overlay, 0.72, preview, 0.28, 0, preview)
+        cv2.rectangle(overlay, (0, 0), (320, 48), (18, 19, 22), -1)
+        cv2.addWeighted(overlay, 0.74, preview, 0.26, 0, preview)
 
         color = (92, 196, 128) if not status.is_suspicious else (90, 168, 240)
-        line1 = f"{status.suspicious_reason}"
-        line2 = (
-            f"Pitch {status.pitch_deg:+.0f} deg  |  Yaw {status.yaw_deg:+.0f} deg"
-            if status.face_present
-            else "Face: Not detected"
+        line1 = status.suspicious_reason
+        if status.face_present:
+            hand_tag = "Hand: Phone" if status.hand_phone_pose else "Hand: Clear"
+            line2 = (
+                f"Pitch {status.pitch_deg:+.0f} (d{status.rel_pitch_deg:+.0f}) | {hand_tag}"
+            )
+        else:
+            line2 = "Face: Not detected"
+
+        cv2.putText(
+            preview, line1, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.46, color, 1, cv2.LINE_AA
         )
         cv2.putText(
-            preview, line1, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA
-        )
-        cv2.putText(
-            preview, line2, (10, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (210, 214, 220), 1, cv2.LINE_AA
+            preview, line2, (10, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (210, 214, 220), 1, cv2.LINE_AA
         )
 
         rgb = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
@@ -423,6 +569,9 @@ class GatekeeperThread(QThread):
             last_suspicious_emit: float = 0.0
             last_fallback_emit: float = time.monotonic()
 
+            cal_pitches: list[float] = []
+            cal_yaws: list[float] = []
+
             while not self._stop_event.is_set():
                 loop_start = time.monotonic()
 
@@ -434,9 +583,32 @@ class GatekeeperThread(QThread):
                 with self._frame_lock:
                     self._latest_frame = frame
 
-                face_present, pitch_deg, yaw_deg = detector.detect(frame)
+                face_present, pitch_deg, yaw_deg, hand_phone_pose, hand_boxes = (
+                    detector.detect(frame, detect_hands=self.detect_hands)
+                )
+
+                # Collect 3 samples (~1s) whenever calibration is requested
+                if self._calibrate_requested.is_set():
+                    if face_present:
+                        cal_pitches.append(pitch_deg)
+                        cal_yaws.append(yaw_deg)
+                        if len(cal_pitches) >= 3:
+                            self._baseline_pitch = float(np.median(cal_pitches))
+                            self._baseline_yaw = float(np.median(cal_yaws))
+                            cal_pitches.clear()
+                            cal_yaws.clear()
+                            self._calibrate_requested.clear()
+                else:
+                    cal_pitches.clear()
+                    cal_yaws.clear()
+
+                base_pitch = self._baseline_pitch if self._baseline_pitch is not None else 0.0
+                base_yaw = self._baseline_yaw if self._baseline_yaw is not None else 0.0
+                rel_pitch = pitch_deg - base_pitch
+                rel_yaw = yaw_deg - base_yaw
+
                 is_suspicious, reason = self._classify_posture(
-                    face_present, pitch_deg, yaw_deg
+                    face_present, rel_pitch, rel_yaw, hand_phone_pose
                 )
 
                 now = time.monotonic()
@@ -457,6 +629,13 @@ class GatekeeperThread(QThread):
                     face_present=face_present,
                     pitch_deg=pitch_deg,
                     yaw_deg=yaw_deg,
+                    rel_pitch_deg=rel_pitch,
+                    rel_yaw_deg=rel_yaw,
+                    baseline_pitch_deg=base_pitch,
+                    baseline_yaw_deg=base_yaw,
+                    calibrated=self._baseline_pitch is not None,
+                    hand_phone_pose=hand_phone_pose,
+                    hands_detected=len(hand_boxes),
                     is_suspicious=is_suspicious,
                     suspicious_reason=reason,
                     suspicious_duration_s=suspicious_dur,
@@ -474,7 +653,7 @@ class GatekeeperThread(QThread):
                     last_suspicious_emit = now
                     self.suspicious_posture.emit(frame.copy(), status)
 
-                # Periodic low-frequency fallback timer (default 10s) to catch upright phone use
+                # Periodic low-frequency fallback timer (default 10s)
                 if (
                     self.fallback_interval_s > 0
                     and (now - last_fallback_emit) >= self.fallback_interval_s
@@ -483,7 +662,7 @@ class GatekeeperThread(QThread):
                     self.fallback_check.emit(frame.copy(), status)
 
                 if self._preview_enabled:
-                    qimg = self._build_preview_qimage(frame, status)
+                    qimg = self._build_preview_qimage(frame, status, hand_boxes)
                     self.preview_frame.emit(qimg, status)
 
                 elapsed = time.monotonic() - loop_start
@@ -491,7 +670,6 @@ class GatekeeperThread(QThread):
                 if sleep_s > 0:
                     self._stop_event.wait(sleep_s)
         finally:
-            # Always release webcam and MediaPipe resources cleanly
             if cap is not None:
                 try:
                     cap.release()

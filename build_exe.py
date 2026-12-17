@@ -9,10 +9,12 @@ from pathlib import Path
 
 def main() -> int:
     root = Path(__file__).resolve().parent
-    model_path = root / "assets" / "face_landmarker.task"
-    if not model_path.is_file():
-        print(f"ERROR: Missing MediaPipe model at {model_path}")
-        return 1
+    face_model_path = root / "assets" / "face_landmarker.task"
+    hand_model_path = root / "assets" / "hand_landmarker.task"
+    for model_path in (face_model_path, hand_model_path):
+        if not model_path.is_file():
+            print(f"ERROR: Missing MediaPipe model at {model_path}")
+            return 1
 
     cmd = [
         sys.executable,
@@ -25,7 +27,9 @@ def main() -> int:
         "--name",
         "FocusSiren",
         "--add-data",
-        f"{model_path};assets",
+        f"{face_model_path};assets",
+        "--add-data",
+        f"{hand_model_path};assets",
         "--collect-binaries",
         "mediapipe",
         "--collect-data",

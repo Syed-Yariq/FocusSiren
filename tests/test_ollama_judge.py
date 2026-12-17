@@ -17,6 +17,7 @@ from src.ollama_judge import (
     OllamaJudge,
     encode_frame_for_vlm,
     parse_judge_response,
+    pick_best_installed_vision_model,
 )
 
 
@@ -152,8 +153,33 @@ def test_health_check_and_localhost_restriction() -> None:
     assert health.reachable is True
     assert health.model_available is True
 
-    # Model missing
-    session.get.return_value = _mock_response({"models": [{"name": "other:7b"}]})
+    # Model missing -> recommends best installed vision model
+    session.get.return_value = _mock_response(
+        {"models": [{"name": "gemma4:e4b"}, {"name": "llava:latest"}]}
+    )
     health2 = judge.check_health()
     assert health2.reachable is True
     assert health2.model_available is False
+    assert health2.recommended_model == "gemma4:e4b"
+    assert pick_best_installed_vision_model(["llava:latest", "gemma4:e4b"]) == "gemma4:e4b"
+
+
+def test_cold_start_timeout_switches_to_strict_warm_timeout_after_first_call() -> None:
+    session = MagicMock(spec=requests.Session)
+    session.post.return_value = _mock_response(
+        {"message": {"content": '{"distracted": false, "reason": "Focused"}'}}
+    )
+
+    judge = OllamaJudge(timeout_s=8.0, cold_start_timeout_s=30.0, session=session)
+    # First call (cold) uses 30s grace timeout
+    judge.judge_frame(_make_dummy_frame())
+    assert session.post.call_args.kwargs["timeout"] == 30.0
+
+    # Second call (warm) uses strict 8s timeout
+    judge.judge_frame(_make_dummy_frame())
+    assert session.post.call_args.kwargs["timeout"] == 8.0
+
+    # Unload resets warm state back to cold
+    judge.unload_model()
+    judge.judge_frame(_make_dummy_frame())
+    assert session.post.call_args.kwargs["timeout"] == 30.0

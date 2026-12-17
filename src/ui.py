@@ -30,7 +30,11 @@ from PyQt6.QtWidgets import (
 )
 
 from src.alarm import AlarmEngine
-from src.gatekeeper import GatekeeperThread, PoseStatus
+from src.gatekeeper import (
+    DEFAULT_PITCH_DROP_THRESHOLD_DEG,
+    GatekeeperThread,
+    PoseStatus,
+)
 from src.ollama_bootstrap import OllamaBootstrapper
 from src.ollama_judge import (
     DEFAULT_MODEL,
@@ -302,23 +306,25 @@ class _PullModelWorker(QThread):
 class _JudgeWorker(QThread):
     """Runs a single Stage 2 Ollama VLM inference off the UI thread."""
 
-    result_ready = pyqtSignal(object, str)  # (JudgeResult, check_kind)
+    result_ready = pyqtSignal(object, str, int)  # (JudgeResult, check_kind, session_gen)
 
     def __init__(
         self,
         judge: OllamaJudge,
         frame: np.ndarray,
         check_kind: str,
+        session_gen: int,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._judge = judge
         self._frame = frame
         self._check_kind = check_kind
+        self._session_gen = session_gen
 
     def run(self) -> None:
         res = self._judge.judge_frame(self._frame)
-        self.result_ready.emit(res, self._check_kind)
+        self.result_ready.emit(res, self._check_kind, self._session_gen)
 
 
 class _UnloadWorker(QThread):
@@ -352,7 +358,12 @@ class MainWindow(QMainWindow):
         self._process = psutil.Process(os.getpid())
         self.config = TimerConfig()
         self.state_machine = FocusStateMachine(config=self.config)
-        self.ollama_judge = OllamaJudge(base_url=DEFAULT_OLLAMA_URL, model=DEFAULT_MODEL)
+        self.ollama_judge = OllamaJudge(
+            base_url=DEFAULT_OLLAMA_URL,
+            model=DEFAULT_MODEL,
+            timeout_s=8.0,
+            cold_start_timeout_s=30.0,
+        )
         self.bootstrapper = OllamaBootstrapper(
             base_url=DEFAULT_OLLAMA_URL, model=DEFAULT_MODEL
         )
@@ -366,6 +377,13 @@ class MainWindow(QMainWindow):
         self._gatekeeper: Optional[GatekeeperThread] = None
         self._active_workers: list[QThread] = []
         self._vlm_busy: bool = False
+        self._session_gen: int = 0
+        self._user_set_model: bool = False
+        self._ignore_yaw: bool = True
+        self._detect_hands: bool = True
+        self._pitch_drop_threshold_deg: float = DEFAULT_PITCH_DROP_THRESHOLD_DEG
+        self._saved_baseline_pitch: Optional[float] = None
+        self._saved_baseline_yaw: Optional[float] = None
         self._last_latency_ms: Optional[float] = None
         self._last_tick_at: float = time.monotonic()
         self._auto_bootstrap_ollama = auto_bootstrap_ollama
@@ -500,6 +518,14 @@ class MainWindow(QMainWindow):
         toggles_row = QHBoxLayout()
         toggles_row.setSpacing(8)
         toggles_row.addStretch()
+
+        self.calibrate_btn = QPushButton("Calibrate Pose")
+        self.calibrate_btn.setObjectName("subtleBtn")
+        self.calibrate_btn.setToolTip(
+            "Record your current head angle as focused (ideal for vertical/angled 2nd-monitor webcams)"
+        )
+        self.calibrate_btn.clicked.connect(self._on_calibrate_pose)
+        toggles_row.addWidget(self.calibrate_btn)
 
         self.preview_toggle_btn = QPushButton("Webcam Preview")
         self.preview_toggle_btn.setObjectName("subtleBtn")
@@ -670,6 +696,28 @@ class MainWindow(QMainWindow):
         self.confirm_delay_spin.valueChanged.connect(self._apply_settings)
         form.addRow("2-Strike Confirm Wait", self.confirm_delay_spin)
 
+        self.pitch_drop_spin = QDoubleSpinBox()
+        self.pitch_drop_spin.setRange(5.0, 45.0)
+        self.pitch_drop_spin.setSingleStep(1.0)
+        self.pitch_drop_spin.setValue(self._pitch_drop_threshold_deg)
+        self.pitch_drop_spin.setSuffix(" °")
+        self.pitch_drop_spin.valueChanged.connect(self._apply_settings)
+        form.addRow("Look-Down Drop (vs Baseline)", self.pitch_drop_spin)
+
+        self.pitch_only_checkbox = QCheckBox(
+            "Pitch-Only Mode (ignore left/right multi-monitor turns)"
+        )
+        self.pitch_only_checkbox.setChecked(self._ignore_yaw)
+        self.pitch_only_checkbox.toggled.connect(self._apply_settings)
+        form.addRow("", self.pitch_only_checkbox)
+
+        self.hand_detect_checkbox = QCheckBox(
+            "Hand Phone-Grip Detection (MediaPipe HandLandmarker)"
+        )
+        self.hand_detect_checkbox.setChecked(self._detect_hands)
+        self.hand_detect_checkbox.toggled.connect(self._apply_settings)
+        form.addRow("", self.hand_detect_checkbox)
+
         # Alarm settings
         vol_row = QHBoxLayout()
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
@@ -724,19 +772,38 @@ class MainWindow(QMainWindow):
 
         model_name = self.model_input.text().strip() or DEFAULT_MODEL
         if model_name != self.ollama_judge.model:
-            self.ollama_judge.model = model_name
+            self._user_set_model = True
+            self.ollama_judge.set_model(model_name)
             self.bootstrapper.model = model_name
             self._check_ollama_health(auto_start=False)
+
+        self._pitch_drop_threshold_deg = self.pitch_drop_spin.value()
+        self._ignore_yaw = self.pitch_only_checkbox.isChecked()
+        self._detect_hands = self.hand_detect_checkbox.isChecked()
 
         self.alarm.escalating_volume = self.escalating_checkbox.isChecked()
         self.alarm.tts_enabled = self.tts_checkbox.isChecked()
 
         if self._gatekeeper is not None:
             self._gatekeeper.update_thresholds(
-                fallback_interval_s=self.config.fallback_interval_s
+                fallback_interval_s=self.config.fallback_interval_s,
+                pitch_drop_threshold_deg=self._pitch_drop_threshold_deg,
+                ignore_yaw=self._ignore_yaw,
+                detect_hands=self._detect_hands,
             )
 
         self._refresh_ui()
+
+    def _on_calibrate_pose(self) -> None:
+        self._saved_baseline_pitch = None
+        self._saved_baseline_yaw = None
+        if self._gatekeeper is not None and self._gatekeeper.isRunning():
+            self._gatekeeper.request_calibration()
+            self.pose_label.setText(
+                "Calibrating focused pose... look normally at your monitor for 1s"
+            )
+        else:
+            self.pose_label.setText("Will calibrate automatically when Focus starts")
 
     def _on_volume_changed(self, value: int) -> None:
         self.volume_pct_label.setText(f"{value}%")
@@ -809,6 +876,8 @@ class MainWindow(QMainWindow):
             self.alarm.stop()
 
         if action.stop_monitoring:
+            self._session_gen += 1
+            self._vlm_busy = False
             self._stop_gatekeeper()
 
         if action.unload_vram:
@@ -842,6 +911,11 @@ class MainWindow(QMainWindow):
         gk = GatekeeperThread(
             fallback_interval_s=self.config.fallback_interval_s,
             suspicious_hold_s=self.config.suspicious_hold_s,
+            pitch_drop_threshold_deg=self._pitch_drop_threshold_deg,
+            ignore_yaw=self._ignore_yaw,
+            detect_hands=self._detect_hands,
+            baseline_pitch_deg=self._saved_baseline_pitch,
+            baseline_yaw_deg=self._saved_baseline_yaw,
             parent=self,
         )
         gk.set_preview_enabled(self.preview_toggle_btn.isChecked())
@@ -852,10 +926,18 @@ class MainWindow(QMainWindow):
         gk.camera_error.connect(self._on_camera_error)
         self._gatekeeper = gk
         gk.start()
-        self.pose_label.setText("Webcam active · Stage 1 MediaPipe running (~3 FPS)")
+        self.pose_label.setText(
+            "Webcam active · Auto-calibrating focused pose (~1s)..."
+            if self._saved_baseline_pitch is None
+            else f"Webcam active · Baseline pitch {self._saved_baseline_pitch:+.0f}°"
+        )
 
     def _stop_gatekeeper(self) -> None:
         if self._gatekeeper is not None:
+            bp, by = self._gatekeeper.get_baseline()
+            if bp is not None:
+                self._saved_baseline_pitch = bp
+                self._saved_baseline_yaw = by
             self._gatekeeper.stop_monitoring()
             self._gatekeeper = None
         self.pose_label.setText("Webcam inactive (released)")
@@ -866,12 +948,23 @@ class MainWindow(QMainWindow):
     def _on_posture_updated(self, status: PoseStatus) -> None:
         if not self.state_machine.is_monitoring_active:
             return
+        if status.calibrated:
+            self._saved_baseline_pitch = status.baseline_pitch_deg
+            self._saved_baseline_yaw = status.baseline_yaw_deg
+
         if status.face_present:
+            hand_txt = "Hand: Phone grip" if status.hand_phone_pose else "Hand: Clear"
+            cal_txt = (
+                f"Δ{status.rel_pitch_deg:+.0f}° vs {status.baseline_pitch_deg:+.0f}°"
+                if status.calibrated
+                else "Calibrating..."
+            )
             self.pose_label.setText(
-                f"{status.suspicious_reason} · Pitch {status.pitch_deg:+.0f}° · Yaw {status.yaw_deg:+.0f}°"
+                f"{status.suspicious_reason} · Pitch {status.pitch_deg:+.0f}° ({cal_txt}) · {hand_txt}"
             )
         else:
-            self.pose_label.setText("No face detected in frame")
+            hand_txt = " · Hand: Phone grip" if status.hand_phone_pose else ""
+            self.pose_label.setText(f"No face detected in frame{hand_txt}")
 
         action = self.state_machine.on_posture_update(is_focused=not status.is_suspicious)
         if action.request_vlm_check or action.stop_alarm:
@@ -919,6 +1012,24 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_health_result(self, health: OllamaHealth) -> None:
+        # If default model isn't pulled yet, auto-switch to an installed local vision
+        # model (e.g. gemma4:e4b) so FocusSiren works out of the box with zero 404s.
+        if (
+            health.reachable
+            and not health.model_available
+            and not self._user_set_model
+            and health.recommended_model
+        ):
+            rec = health.recommended_model
+            self.ollama_judge.set_model(rec)
+            self.bootstrapper.model = rec
+            self.model_input.blockSignals(True)
+            self.model_input.setText(rec)
+            self.model_input.blockSignals(False)
+            self.ollama_status_label.setText(f"Ollama ready ({rec} · auto)")
+            self.pull_model_btn.setVisible(False)
+            return
+
         self.ollama_status_label.setText(health.message)
         self.pull_model_btn.setVisible(health.reachable and not health.model_available)
 
@@ -943,12 +1054,23 @@ class MainWindow(QMainWindow):
         if self._vlm_busy:
             return
         self._vlm_busy = True
-        worker = _JudgeWorker(self.ollama_judge, frame, check_kind, parent=self)
+        if not self.ollama_judge._model_warm:
+            self.reason_label.setText(
+                f"Loading {self.ollama_judge.model} into VRAM (first check)..."
+            )
+        worker = _JudgeWorker(
+            self.ollama_judge, frame, check_kind, self._session_gen, parent=self
+        )
         worker.result_ready.connect(self._on_vlm_worker_result)
         self._track_worker(worker)
         worker.start()
 
-    def _on_vlm_worker_result(self, result: JudgeResult, _check_kind: str) -> None:
+    def _on_vlm_worker_result(
+        self, result: JudgeResult, _check_kind: str, session_gen: int
+    ) -> None:
+        if session_gen != self._session_gen:
+            # Stale response from before Pause/Reset/Skip — ignore completely
+            return
         self._vlm_busy = False
         if result.latency_ms > 0:
             self._last_latency_ms = result.latency_ms
@@ -1022,11 +1144,11 @@ class MainWindow(QMainWindow):
         # Last VLM reason
         if sm.alert_state == AlertState.WARNING:
             self.reason_label.setText(
-                f"Strike 1: {sm.last_vlm_reason or 'Possible phone'} · Confirming in {self.config.confirm_delay_s:.1f}s..."
+                f"Strike 1/2: {sm.last_vlm_reason or 'Possible phone'} · Confirming in {self.config.confirm_delay_s:.1f}s..."
             )
         elif sm.alert_state == AlertState.ALARM:
             self.reason_label.setText(
-                f"ALARM: {sm.last_vlm_reason or 'Phone distraction'} · Look back at screen to clear"
+                f"ALARM (Strike 2/2): {sm.last_vlm_reason or 'Phone distraction'} · Put phone down & look at screen"
             )
         elif sm.last_vlm_reason:
             self.reason_label.setText(f"Last check: {sm.last_vlm_reason}")

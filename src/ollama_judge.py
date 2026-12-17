@@ -1,4 +1,4 @@
-"""Stage 2 Local Ollama Vision Judge (gemma4:e2b).
+"""Stage 2 Local Ollama Vision Judge (gemma4:e2b / installed gemma4 vision models).
 
 Communicates strictly with the local Ollama server (http://localhost:11434).
 Frames are resized to 384x384 and JPEG-encoded in memory only — never written to disk.
@@ -26,20 +26,35 @@ DEFAULT_TIMEOUT_S = 8.0
 VLM_IMAGE_SIZE = (384, 384)
 VLM_JPEG_QUALITY = 80
 
+# Vision model preference order when auto-detecting an installed fallback model
+_VISION_MODEL_PRIORITY = (
+    "gemma4:e2b",
+    "gemma4:e4b",
+    "gemma4",
+    "qwen2.5vl",
+    "llama3.2-vision",
+    "llava",
+)
+
 SYSTEM_PROMPT = (
     "You are FocusSiren, a strict privacy-first study distraction classifier. "
     "Examine the webcam image and determine ONLY whether the user is distracted "
     "by a smartphone or doomscrolling.\n\n"
+    "MULTI-MONITOR / ANGLED WEBCAM NOTE:\n"
+    "- The webcam may be mounted high or on a side/vertical monitor. Simply "
+    "looking angled toward a monitor is NORMAL focused work ({\"distracted\": false}).\n"
+    "- Focus on whether a smartphone is visible in hand/view OR hands are clearly "
+    "holding/tapping/scrolling a phone.\n\n"
     "EXPLICIT ALLOWLIST (ALWAYS return {\"distracted\": false}):\n"
     "- Holding a pen, pencil, or stylus\n"
     "- Looking down to write in a notebook or read a textbook or paper\n"
     "- Using a calculator, keyboard, or mouse\n"
     "- Drinking from a mug, cup, or water bottle\n"
     "- Resting chin or head on hand while thinking\n"
-    "- Working normally at a desk or monitor\n\n"
+    "- Working normally at a desk or angled toward a monitor\n\n"
     "BIAS TOWARD INNOCENCE:\n"
     "- Return {\"distracted\": true} ONLY if a smartphone is clearly visible in "
-    "hand/view OR there is unmistakable phone-scrolling posture.\n"
+    "hand/view OR there is unmistakable phone-holding/scrolling posture.\n"
     "- If the image is blurry, dark, partially occluded, or ambiguous in any way, "
     "ALWAYS return {\"distracted\": false}.\n\n"
     "OUTPUT FORMAT:\n"
@@ -66,7 +81,24 @@ class OllamaHealth:
     reachable: bool
     model_available: bool
     available_models: list[str] = field(default_factory=list)
+    recommended_model: Optional[str] = None
     message: str = ""
+
+
+def pick_best_installed_vision_model(
+    available_models: list[str], preferred: str = DEFAULT_MODEL
+) -> Optional[str]:
+    """Return preferred if installed, otherwise the best installed local vision model."""
+    if not available_models:
+        return None
+    for name in available_models:
+        if name == preferred or name == f"{preferred}:latest":
+            return name
+    for prefix in _VISION_MODEL_PRIORITY:
+        for name in available_models:
+            if name == prefix or name.startswith(prefix + ":") or name.startswith(prefix):
+                return name
+    return None
 
 
 def _validate_localhost_url(url: str) -> str:
@@ -102,12 +134,12 @@ def parse_judge_response(raw_text: str) -> tuple[bool, str]:
 
     cleaned = raw_text.strip()
 
-    # Strip markdown code fences if the model wrapped JSON anyway
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    fence_match = re.search(
+        r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE
+    )
     if fence_match:
         cleaned = fence_match.group(1).strip()
     elif not cleaned.startswith("{"):
-        # Attempt to locate the first JSON object inside surrounding prose
         brace_match = re.search(r"\{.*?\}", cleaned, flags=re.DOTALL)
         if brace_match:
             cleaned = brace_match.group(0).strip()
@@ -132,7 +164,6 @@ def parse_judge_response(raw_text: str) -> tuple[bool, str]:
     reason = str(raw_reason).strip() if raw_reason is not None else ""
     if not reason:
         reason = "Phone distraction" if distracted else "Focused on task"
-    # Keep reason concise
     if len(reason) > 80:
         reason = reason[:77].rstrip() + "..."
 
@@ -147,14 +178,22 @@ class OllamaJudge:
         base_url: str = DEFAULT_OLLAMA_URL,
         model: str = DEFAULT_MODEL,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        cold_start_timeout_s: Optional[float] = None,
         keep_alive: str = DEFAULT_KEEP_ALIVE,
         session: Optional[requests.Session] = None,
     ) -> None:
         self.base_url: str = _validate_localhost_url(base_url)
         self.model: str = model
         self.timeout_s: float = timeout_s
+        self.cold_start_timeout_s: Optional[float] = cold_start_timeout_s
         self.keep_alive: str = keep_alive
         self._session: requests.Session = session or requests.Session()
+        self._model_warm: bool = False
+
+    def set_model(self, model: str) -> None:
+        if model != self.model:
+            self.model = model
+            self._model_warm = False
 
     def build_chat_payload(self, image_b64: str) -> dict[str, Any]:
         """Build the exact Ollama /api/chat request payload."""
@@ -210,11 +249,13 @@ class OllamaJudge:
             name == target or name == f"{target}:latest" or name.split(":")[0] == target
             for name in names
         )
+        recommended = pick_best_installed_vision_model(names, preferred=target)
         if found:
             return OllamaHealth(
                 reachable=True,
                 model_available=True,
                 available_models=names,
+                recommended_model=target,
                 message=f"Ollama ready ({self.model})",
             )
 
@@ -222,6 +263,7 @@ class OllamaJudge:
             reachable=True,
             model_available=False,
             available_models=names,
+            recommended_model=recommended,
             message=f"Model '{self.model}' not found. Run: ollama pull {self.model}",
         )
 
@@ -247,9 +289,14 @@ class OllamaJudge:
         t0 = start_time if start_time is not None else time.perf_counter()
         url = f"{self.base_url}/api/chat"
         payload = self.build_chat_payload(image_b64)
+        effective_timeout = (
+            self.cold_start_timeout_s
+            if (not self._model_warm and self.cold_start_timeout_s is not None)
+            else self.timeout_s
+        )
 
         try:
-            resp = self._session.post(url, json=payload, timeout=self.timeout_s)
+            resp = self._session.post(url, json=payload, timeout=effective_timeout)
             resp.raise_for_status()
             data = resp.json()
         except requests.Timeout:
@@ -277,6 +324,7 @@ class OllamaJudge:
                 error=str(exc),
             )
 
+        self._model_warm = True
         latency_ms = (time.perf_counter() - t0) * 1000.0
         content = ""
         if isinstance(data, dict):
@@ -296,6 +344,7 @@ class OllamaJudge:
 
     def unload_model(self, timeout_s: float = 5.0) -> bool:
         """Immediately unload the model from GPU VRAM by sending keep_alive=0."""
+        self._model_warm = False
         url = f"{self.base_url}/api/chat"
         payload = {
             "model": self.model,
